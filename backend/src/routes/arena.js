@@ -524,4 +524,26 @@ router.get('/attempts/me', async (req, res) => {
   res.json({ attempts: rows.map(attemptOut) });
 });
 
+/**
+ * POST /arena/shares { channel, refId?, title?, feedPostId? } — a member shared a ProveIt card (FitFeed / WhatsApp /
+ * Instagram / other apps). Recorded for the admin panel (Live activity, member profile).
+ */
+router.post('/shares', async (req, res) => {
+  const b = validate(
+    z.object({
+      channel: z.enum(['fitfeed', 'whatsapp', 'instagram', 'other']),
+      refId: z.string().trim().max(80).optional(),
+      title: z.string().trim().max(160).optional(),
+      feedPostId: z.string().uuid().optional(),
+    }),
+    req.body ?? {},
+  );
+  const row = await queryOne(
+    `INSERT INTO share_events (user_id, kind, channel, ref_id, title, feed_post_id)
+     VALUES ($1, 'proveit', $2, $3, $4, $5) RETURNING id, channel, created_at`,
+    [req.user.id, b.channel, b.refId ?? null, b.title ?? null, b.feedPostId ?? null],
+  );
+  res.status(201).json({ share: row });
+});
+
 export default router;

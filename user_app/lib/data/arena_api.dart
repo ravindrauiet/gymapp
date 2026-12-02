@@ -229,9 +229,16 @@ class ArenaSubmitResult {
   final bool clipRequired;
 }
 
+/// ProveIt exercises hidden in the app for now (owner, Nov 2026: pull-up counting isn't reliable yet).
+/// The server also switches them off (migration 224); this hides them for older servers too.
+const kHiddenArenaExercises = {'pullups'};
+
 extension ArenaApi on FitkeyApi {
   Future<List<ArenaExercise>> arenaExercises() async =>
-      ((await client.get('/arena/exercises'))['exercises'] as List).map((e) => ArenaExercise.fromJson(e)).toList();
+      ((await client.get('/arena/exercises'))['exercises'] as List)
+          .map((e) => ArenaExercise.fromJson(e))
+          .where((e) => !kHiddenArenaExercises.contains(e.id))
+          .toList();
 
   Future<ArenaExercise> arenaExercise(String id) async =>
       ArenaExercise.fromJson((await client.get('/arena/exercises/$id'))['exercise']);

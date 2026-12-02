@@ -984,9 +984,12 @@ class BurpeeCounter extends RepCounter {
 /// Changes of state need 250 ms of agreement, so one noisy frame neither pauses nor resumes the timer; the delays
 /// on the way in and out cancel out, so a 60 s hold reads 60 s.
 class PlankCounter extends RepCounter {
-  static const double pauseSag = 0.065, resumeSag = 0.045;
-  static const double pausePike = 0.085, resumePike = 0.06;
-  static const double kneesDown = 0.025, kneesUp = 0.04;
+  // Real-phone tuning (Nov 2026): members' good planks read up to ~0.06 sag / 0.03 knee lift with pose noise, so the
+  // old limits (0.065 / 0.04) kept the timer from ever starting. Clear faults (13 cm sag, 18 cm pike, knees down)
+  // still pause it.
+  static const double pauseSag = 0.08, resumeSag = 0.06;
+  static const double pausePike = 0.11, resumePike = 0.085;
+  static const double kneesDown = 0.012, kneesUp = 0.02;
   static const double minSupport = 0.10;
   static const double maxTilt = 35;
   static const Duration debounce = Duration(milliseconds: 250);
@@ -1016,6 +1019,22 @@ class PlankCounter extends RepCounter {
   /// Last measured hip offset from the line in body lengths (positive = sagging), for diagnostics and tests.
   double hipOffset = 0;
 
+  /// True while the legs are out of the frame and the plank is judged from the upper body only.
+  bool get torsoMode => _torsoMode;
+  bool _torsoMode = false;
+
+  // Upper-body-only judgement (portrait phones often can't fit a whole body lying sideways — knees and ankles are
+  // cut off). Lengths are in torso lengths (shoulder to hip, ≈ 0.5 m):
+  //   level     shoulder→hip within 40° of horizontal
+  //   support   elbows / hands below the shoulders by ≥ 0.4 (propped on the arms ≈ 0.6+; lying flat ≈ 0.1)
+  //   hip drop  hip below the shoulder by ≤ 0.40 (forearm plank ≈ 0.1–0.25; sphinx / lying on the forearms ≈ 0.5+)
+  //   pike      hip above the shoulder by ≤ 0.45
+  static const double torsoMaxTilt = 40, torsoMinSupport = 0.4;
+  static const double torsoPauseDrop = 0.40, torsoResumeDrop = 0.34;
+  static const double torsoPausePike = 0.45, torsoResumePike = 0.38;
+  final _torsoDrop = _Median3();
+  final _torsoDropS = _TimeEma(150);
+
   /// Whether the timer is running right now.
   bool get running => _good && !_broken;
 
@@ -1034,7 +1053,7 @@ class PlankCounter extends RepCounter {
     .._started = _started;
 
   @override
-  String get lostCue => 'Phone to your side — shoulders to ankles in the frame';
+  String get lostCue => 'Phone upright on the floor, 2–3 m to your side — keep your shoulders and hips in view';
 
   @override
   Duration get lostAfter => const Duration(milliseconds: 1500);
@@ -1094,7 +1113,8 @@ class PlankCounter extends RepCounter {
         useKnee = an == null;
       }
     }
-    if (side == null) return false;
+    if (side == null) return _processTorsoOnly(p, t);
+    _torsoMode = false;
     final sh = p[side.shoulder]!, hip = p[side.hip]!;
     final end = useKnee ? p[side.knee]! : p[side.ankle]!;
     final len = _dist(sh, end);
@@ -1136,7 +1156,12 @@ class PlankCounter extends RepCounter {
     final kneesOk = kneeLift == null ? _kneesOk : (_good ? kneeLift >= kneesDown : kneeLift >= kneesUp);
     _kneesOk = kneesOk;
     final want = _posture && sagOk && pikeOk && kneesOk;
+    return _advance(t, want: want, sagOk: sagOk, pikeOk: pikeOk, kneesOk: kneesOk);
+  }
 
+  /// Shared by the full-body and upper-body judgements: debounced good/bad state, the hold timer, the end of the
+  /// hold and the coaching cue.
+  bool _advance(Duration t, {required bool want, required bool sagOk, required bool pikeOk, required bool kneesOk}) {
     final wasGood = _good;
     if (want != _good) {
       _pendingSince ??= t;
@@ -1194,6 +1219,49 @@ class PlankCounter extends RepCounter {
       cue = const Cue('Hold still — straight line…', CueTone.info);
     }
     return true;
+  }
+}
+
+extension on PlankCounter {
+  /// Judges the plank from shoulder, hip and elbow / wrist when the legs are not visible.
+  bool _processTorsoOnly(PoseFrame p, Duration t) {
+    BodySide? side;
+    var best = -1.0;
+    for (final s in const [_left, _right]) {
+      final sh = PlankCounter._at(p, s.shoulder), hip = PlankCounter._at(p, s.hip);
+      if (sh == null || hip == null) continue;
+      final score = (sh.likelihood + hip.likelihood) / 2;
+      if (score > best) {
+        best = score;
+        side = s;
+      }
+    }
+    if (side == null) return false;
+    _torsoMode = true;
+    final sh = p[side.shoulder]!, hip = p[side.hip]!;
+    final torso = _dist(sh, hip);
+    if (torso <= 0) return false;
+    final tilt = _tilt.add(tiltFromHorizontal(sh, hip));
+    final drop = _torsoDropS.add(_torsoDrop.add((hip.y - sh.y) / torso), t);
+    hipOffset = drop;
+
+    Pt? support;
+    for (final s in [side, side == _left ? _right : _left]) {
+      for (final j in [s.elbow, s.wrist]) {
+        final q = PlankCounter._at(p, j);
+        if (q != null && (support == null || q.y > support.y)) support = q;
+      }
+      if (support != null) break;
+    }
+    if (support != null) {
+      final lift = _support.add((support.y - sh.y) / torso);
+      _posture = tilt <= PlankCounter.torsoMaxTilt && lift >= PlankCounter.torsoMinSupport;
+    } else {
+      _posture = _posture && tilt <= PlankCounter.torsoMaxTilt;
+    }
+    final dropOk = _good ? drop <= PlankCounter.torsoPauseDrop : drop <= PlankCounter.torsoResumeDrop;
+    final pikeOk = _good ? drop >= -PlankCounter.torsoPausePike : drop >= -PlankCounter.torsoResumePike;
+    return _advance(t, want: _posture && dropOk && pikeOk, sagOk: dropOk, pikeOk: pikeOk, kneesOk: true);
   }
 }
 

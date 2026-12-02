@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ProveIt share cards written to the app cache and handed to WhatsApp / Instagram (MainActivity "fitkey/share"). -->
+<paths>
+    <cache-path name="shares" path="shares/" />
+</paths>

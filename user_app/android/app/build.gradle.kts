@@ -74,4 +74,6 @@ dependencies {
     // Connect, no Google account, only ACTIVITY_RECOGNITION). Read by MainActivity's "fitkey/steps" channel.
     implementation("com.google.android.gms:play-services-fitness:21.2.0")
     implementation("com.google.android.gms:play-services-base:18.5.0")
+    // FileProvider for sharing ProveIt cards to WhatsApp / Instagram.
+    implementation("androidx.core:core-ktx:1.13.1")
 }

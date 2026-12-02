@@ -88,7 +88,7 @@ class _ArenaTabState extends State<ArenaTab> {
                 EmptyView(
                   icon: Icons.search_off_rounded,
                   title: 'No challenge matches "${widget.query.trim()}"',
-                  message: 'Try pushups, squats, pullups or plank.',
+                  message: 'Try pushups, squats or plank.',
                 )
               else
                 for (final e in list)

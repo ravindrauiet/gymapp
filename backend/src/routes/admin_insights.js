@@ -86,6 +86,10 @@ const EVENT_BRANCHES = {
            FROM circle_members cm JOIN circles c ON c.id = cm.circle_id`,
   event: `SELECT cp.joined_at, cp.user_id, 'event', 'Joined ' || ct.title, '', NULL::int, ct.id
           FROM contest_participants cp JOIN contests ct ON ct.id = cp.contest_id`,
+  share: `SELECT se.created_at, se.user_id, 'share', 'Shared ' || CASE se.kind WHEN 'proveit' THEN 'a ProveIt card' ELSE se.kind END || ' to ' ||
+                  CASE se.channel WHEN 'fitfeed' THEN 'FitFeed' WHEN 'whatsapp' THEN 'WhatsApp' WHEN 'instagram' THEN 'Instagram' ELSE 'another app' END,
+                  COALESCE(se.title, ''), NULL::int, se.feed_post_id
+           FROM share_events se`,
   report: `SELECT ur.created_at, ur.reported_id, 'report', 'Was reported by a member', left(ur.reason, 120), NULL::int, ur.id
            FROM user_reports ur`,
 };
@@ -96,7 +100,7 @@ const USER_COL = {
   membership: 'm.user_id', store_order: 'o.user_id', payment: 'p.user_id', meal: 'ml.user_id', steps: 'sl.user_id',
   workout: 'a.user_id', trip: 't.user_id', proveit: 'aa.user_id', post: 'fp.user_id', comment: 'fc.user_id',
   weight: 'w.user_id', referral: 'r.referrer_id', coins: 'cl.user_id', trainer: 'tb.user_id', rating: 'vr.user_id',
-  circle: 'cm.user_id', event: 'cp.user_id', report: 'ur.reported_id',
+  circle: 'cm.user_id', event: 'cp.user_id', report: 'ur.reported_id', share: 'se.user_id',
 };
 /** The SQL expression (per branch) holding the event time, for "before" paging. */
 const TIME_COL = {
@@ -105,7 +109,7 @@ const TIME_COL = {
   meal: 'ml.logged_at', steps: 'sl.synced_at', workout: 'a.logged_at', trip: 't.started_at', proveit: 'aa.created_at',
   post: 'fp.created_at', comment: 'fc.created_at', weight: "(w.logged_on::timestamptz + interval '12 hours')",
   referral: 'r.created_at', coins: 'cl.created_at', trainer: 'tb.created_at', rating: 'vr.updated_at',
-  circle: 'cm.joined_at', event: 'cp.joined_at', report: 'ur.created_at',
+  circle: 'cm.joined_at', event: 'cp.joined_at', report: 'ur.created_at', share: 'se.created_at',
 };
 /** Activity filter groups shown in the admin panel. */
 export const EVENT_GROUPS = {
@@ -113,7 +117,7 @@ export const EVENT_GROUPS = {
   money: ['subscription', 'wallet_pass', 'membership', 'store_order', 'payment', 'trainer', 'coins'],
   visits: ['checkin', 'booking', 'trainer'],
   fitness: ['steps', 'workout', 'trip', 'proveit', 'meal', 'weight'],
-  social: ['post', 'comment', 'circle', 'event', 'referral', 'rating', 'report'],
+  social: ['post', 'comment', 'share', 'circle', 'event', 'referral', 'rating', 'report'],
   signups: ['signup'],
 };
 

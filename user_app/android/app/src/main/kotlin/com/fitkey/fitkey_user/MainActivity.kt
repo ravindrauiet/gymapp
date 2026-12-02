@@ -7,9 +7,12 @@ import com.google.android.gms.fitness.LocalRecordingClient
 import com.google.android.gms.fitness.data.LocalDataType
 import com.google.android.gms.fitness.data.LocalField
 import com.google.android.gms.fitness.request.LocalDataReadRequest
+import android.content.Intent
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
@@ -29,6 +32,40 @@ import java.util.concurrent.TimeUnit
 class MainActivity : FlutterFragmentActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        // "fitkey/share": send a ProveIt card image (+ text) straight to one app, e.g. WhatsApp or Instagram.
+        //  shareImageTo({packages: [String], bytes: ByteArray, text: String}) → the package used, or null when none of
+        //  them is installed (the app then falls back to the system share sheet).
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "fitkey/share").setMethodCallHandler { call, result ->
+            try {
+                if (call.method != "shareImageTo") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                val packages = call.argument<List<String>>("packages") ?: emptyList()
+                val bytes = call.argument<ByteArray>("bytes")
+                val text = call.argument<String>("text") ?: ""
+                val target = packages.firstOrNull { isInstalled(it) }
+                if (target == null || bytes == null) {
+                    result.success(null)
+                    return@setMethodCallHandler
+                }
+                val dir = File(cacheDir, "shares").apply { mkdirs() }
+                dir.listFiles()?.forEach { if (System.currentTimeMillis() - it.lastModified() > 86_400_000) it.delete() }
+                val file = File(dir, "proveit-${System.currentTimeMillis()}.png").apply { writeBytes(bytes) }
+                val uri = FileProvider.getUriForFile(this, "$packageName.fitkey.shareprovider", file)
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "image/png"
+                    setPackage(target)
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    if (text.isNotEmpty()) putExtra(Intent.EXTRA_TEXT, text)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(intent)
+                result.success(target)
+            } catch (e: Exception) {
+                result.error("share_failed", e.message, null)
+            }
+        }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "fitkey/steps").setMethodCallHandler { call, result ->
             try {
                 when (call.method) {
@@ -57,6 +94,13 @@ class MainActivity : FlutterFragmentActivity() {
                 result.error("steps_error", e.message, null)
             }
         }
+    }
+
+    private fun isInstalled(pkg: String): Boolean = try {
+        packageManager.getPackageInfo(pkg, 0)
+        true
+    } catch (e: Exception) {
+        false
     }
 
     private fun isAvailable(): Boolean =
