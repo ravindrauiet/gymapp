@@ -130,6 +130,10 @@ class _ContestDetailScreenState extends State<ContestDetailScreen> {
         'squats' => 'Squats',
         'plank' => 'Plank',
         'burpees' => 'Burpees',
+        'lunges' => 'Lunges',
+        'jumping_jacks' => 'Jumping jacks',
+        'high_knees' => 'High knees',
+        'glute_bridges' => 'Glute bridges',
         null => 'ProveIt',
         _ => id[0].toUpperCase() + id.substring(1),
       };

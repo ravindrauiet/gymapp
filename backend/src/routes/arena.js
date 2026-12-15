@@ -32,7 +32,10 @@ import { FILES_PATH } from './files.js';
 const router = Router();
 router.use(requireAuth('user'));
 
-const EXERCISE_IDS = ['pushups', 'pullups', 'squats', 'plank', 'burpees']; // burpees: data kept, hidden in v1
+const EXERCISE_IDS = ['pushups', 'pullups', 'squats', 'plank', 'burpees', 'lunges', 'jumping_jacks', 'high_knees', 'glute_bridges']; // burpees: data kept, hidden
+// Exercises added in Dec 2026. App builds before 1.2.8 have no camera counter for them (opening one would error), so
+// they are listed only when the app asks for set 2 (GET /arena/exercises?set=2, sent by 1.2.8+).
+const SET2_EXERCISES = ['lunges', 'jumping_jacks', 'high_knees', 'glute_bridges'];
 const MODES = ['levels', 'unlimited'];
 const TOP_N = 10;
 
@@ -208,7 +211,9 @@ const activeExercises = () =>
 /** GET /arena/exercises — the v1 challenges with my AIR, city rank, best, and level badges. */
 router.get('/exercises', async (req, res) => {
   await settlePendingCoins(req.user.id);
-  const [exercises, badges] = await Promise.all([activeExercises(), myBadges(req.user.id)]);
+  const set2 = String(req.query.set ?? '') >= '2';
+  const [all, badges] = await Promise.all([activeExercises(), myBadges(req.user.id)]);
+  const exercises = set2 ? all : all.filter((ex) => !SET2_EXERCISES.includes(ex.id));
   const out = await Promise.all(
     exercises.map(async (ex) => ({ ...publicExercise(ex, badges), stats: await myStats(ex.id, req.user.id) })),
   );

@@ -116,6 +116,10 @@ abstract class RepCounter {
     'pullups' => PullupCounter(),
     'plank' => PlankCounter(),
     'burpees' => BurpeeCounter(),
+    'lunges' => LungeCounter(),
+    'jumping_jacks' => JumpingJackCounter(),
+    'high_knees' => HighKneesCounter(),
+    'glute_bridges' => GluteBridgeCounter(),
     _ => throw ArgumentError('Unknown arena exercise $id'),
   };
 
@@ -1290,5 +1294,239 @@ class UnlimitedSetRule {
     final last = c.lastRepAt;
     final left = last == null ? firstRepWithin - elapsed : idle - (elapsed - last);
     return left.isNegative ? Duration.zero : left;
+  }
+}
+
+// =====================================================================================================================
+// New ProveIt exercises (Dec 2026): lunges, jumping jacks, high knees, glute bridges.
+// All lengths are in torso lengths (shoulder to hip, about 0.5 m on an adult) so the phone distance doesn't matter.
+// =====================================================================================================================
+
+/// Mid-point of two optional points (either one when the other is missing).
+Pt? _mid(Pt? a, Pt? b) {
+  if (a == null) return b;
+  if (b == null) return a;
+  return Pt((a.x + b.x) / 2, (a.y + b.y) / 2, math.min(a.likelihood, b.likelihood));
+}
+
+Pt? _seen(PoseFrame p, Joint j) {
+  final q = p[j];
+  return q != null && q.likelihood >= kMinLikelihood ? q : null;
+}
+
+/// Lunges, phone side-on. One rep = standing → step into a lunge with the front knee bent to about 90° → back up.
+/// The more-bent knee is measured (that is the front knee). What separates a lunge from a squat: the feet are split
+/// front-to-back at the bottom; a squat with the feet together counts as a partial with a cue.
+class LungeCounter extends _FlexCounter {
+  LungeCounter() : super(downAt: 108, upAt: 155, startAt: 140);
+
+  /// Front and back ankle at least this far apart (in torso lengths) at the bottom of a lunge.
+  static const double minStagger = 0.55;
+
+  @override
+  String get lowerCue => 'Go lower — front knee to about 90°';
+  @override
+  String get upCue => 'Stand all the way up between lunges';
+  @override
+  String get readyCue => 'Standing tall — step into a lunge';
+  @override
+  String get lostCue => 'Step back — hips, knees and feet must be visible (phone to your side)';
+  @override
+  String get formCueForPartial => 'Step one foot forward — that looked like a squat';
+
+  double? _kneeAngle(PoseFrame p, BodySide s) {
+    final hip = _seen(p, s.hip), knee = _seen(p, s.knee), ankle = _seen(p, s.ankle);
+    if (hip == null || knee == null || ankle == null) return null;
+    return angleAt(hip, knee, ankle);
+  }
+
+  @override
+  double? measure(PoseFrame p) {
+    final l = _kneeAngle(p, _left), r = _kneeAngle(p, _right);
+    if (l == null && r == null) return null;
+    if (l == null) return r;
+    if (r == null) return l;
+    return math.min(l, r);
+  }
+
+  @override
+  String? formProblem(PoseFrame p) {
+    final a = measure(p);
+    if (a == null || a > startAt) return null; // only judge the split while bending
+    final la = _seen(p, Joint.leftAnkle), ra = _seen(p, Joint.rightAnkle);
+    final sh = _mid(_seen(p, Joint.leftShoulder), _seen(p, Joint.rightShoulder));
+    final hip = _mid(_seen(p, Joint.leftHip), _seen(p, Joint.rightHip));
+    if (la == null || ra == null || sh == null || hip == null) return null; // can't tell: don't punish
+    final torso = _dist(sh, hip);
+    if (torso <= 0) return null;
+    return (la.x - ra.x).abs() / torso < minStagger ? formCueForPartial : null;
+  }
+}
+
+/// Jumping jacks, phone in front. One rep = feet together, hands down → jump: feet wide AND hands overhead → back.
+/// Arms only or legs only is a partial rep with a cue.
+class JumpingJackCounter extends RepCounter {
+  /// Hands this far above the shoulders (torso lengths) = overhead; below this = down by the sides.
+  static const double handsUp = 0.55, handsDown = 0.05;
+
+  /// Ankles apart, in shoulder widths: open ≥ 1.35, closed ≤ 1.0.
+  static const double feetOpen = 1.35, feetClosed = 1.0;
+
+  final _hands = _Median3();
+  final _feet = _Median3();
+  bool _armed = false;
+  bool _open = false;
+  bool _sawHands = false, _sawFeet = false;
+
+  @override
+  String get lostCue => 'Step back — your whole body and raised hands must be in view (phone in front of you)';
+
+  @override
+  bool process(PoseFrame p, Duration t) {
+    final ls = _seen(p, Joint.leftShoulder), rs = _seen(p, Joint.rightShoulder);
+    final lh = _seen(p, Joint.leftHip), rh = _seen(p, Joint.rightHip);
+    final lw = _seen(p, Joint.leftWrist), rw = _seen(p, Joint.rightWrist);
+    final la = _seen(p, Joint.leftAnkle), ra = _seen(p, Joint.rightAnkle);
+    if (ls == null || rs == null || la == null || ra == null || (lw == null && rw == null)) return false;
+    final sh = _mid(ls, rs)!, hip = _mid(lh, rh);
+    final torso = hip == null ? 0.0 : _dist(sh, hip);
+    final width = (ls.x - rs.x).abs();
+    if (torso <= 0 || width <= 0) return false;
+
+    // Highest hand above the shoulders (y grows downwards); both hands when both are visible.
+    final wristY = lw != null && rw != null ? math.max(lw.y, rw.y) : (lw ?? rw)!.y;
+    final hands = _hands.add((sh.y - wristY) / torso);
+    final feet = _feet.add((la.x - ra.x).abs() / width);
+
+    final up = hands >= handsUp, down = hands <= handsDown;
+    final wide = feet >= feetOpen, together = feet <= feetClosed;
+
+    if (!_armed) {
+      if (down && together) {
+        _armed = true;
+        cue = const Cue('Ready — jump!', CueTone.info);
+      } else {
+        cue = const Cue('Stand with feet together, arms by your sides', CueTone.info);
+      }
+      return true;
+    }
+    if (!_open) {
+      _sawHands |= up;
+      _sawFeet |= wide;
+      if (up && wide) {
+        _open = true;
+        cue = const Cue('Now back together', CueTone.info);
+      } else if (down && together && (_sawHands || _sawFeet)) {
+        // Came back without the full star.
+        partial(_sawHands ? 'Jump your feet wide too' : 'Hands all the way overhead');
+        _sawHands = _sawFeet = false;
+      }
+    } else if (down && together) {
+      countRep(t, cue: 'Nice jack!');
+      _open = false;
+      _sawHands = _sawFeet = false;
+    }
+    return true;
+  }
+}
+
+/// High knees, phone in front or to the side. Every knee that comes up to hip height counts as one rep (left and
+/// right separately, the usual way high knees are counted). The body must be upright, so lying leg raises don't count.
+class HighKneesCounter extends RepCounter {
+  /// Knee height relative to the hip, in torso lengths (0 = level with the hip; standing ≈ −0.9).
+  static const double kneeUp = -0.28, kneeDown = -0.6, kneeTry = -0.48;
+  static const Duration minGapSameLeg = Duration(milliseconds: 280);
+
+  final _l = _Median3();
+  final _r = _Median3();
+  final _state = <Joint, _KneeState>{Joint.leftKnee: _KneeState(), Joint.rightKnee: _KneeState()};
+
+  @override
+  String get lostCue => 'Step back — hips and knees must be in view';
+
+  @override
+  bool process(PoseFrame p, Duration t) {
+    final sh = _mid(_seen(p, Joint.leftShoulder), _seen(p, Joint.rightShoulder));
+    final lh = _seen(p, Joint.leftHip), rh = _seen(p, Joint.rightHip);
+    final hip = _mid(lh, rh);
+    if (sh == null || hip == null) return false;
+    final torso = _dist(sh, hip);
+    if (torso <= 0) return false;
+    if (tiltFromHorizontal(sh, hip) < 55) {
+      cue = const Cue('Stand up tall to do high knees', CueTone.warn);
+      return true;
+    }
+    var any = false;
+    for (final (knee, h, filt) in [(Joint.leftKnee, lh ?? hip, _l), (Joint.rightKnee, rh ?? hip, _r)]) {
+      final k = _seen(p, knee);
+      if (k == null) continue;
+      any = true;
+      final lift = filt.add((h.y - k.y) / torso);
+      final st = _state[knee]!;
+      if (!st.up) {
+        st.best = math.max(st.best, lift);
+        if (lift >= kneeUp) {
+          st.up = true;
+          if (st.lastAt == null || t - st.lastAt! >= minGapSameLeg) {
+            st.lastAt = t;
+            _lastRepAt = t;
+            reps++;
+            cue = const Cue('Knees up — keep going!', CueTone.good);
+          }
+        } else if (lift <= kneeDown && st.best >= kneeTry) {
+          partial('Knees higher — up to hip height');
+          st.best = -9;
+        } else if (lift <= kneeDown) {
+          st.best = -9;
+        }
+      } else if (lift <= kneeDown) {
+        st.up = false;
+        st.best = -9;
+      }
+    }
+    if (!any) return false;
+    if (reps == 0 && cue.tone != CueTone.warn) cue = const Cue('Drive your knees up to hip height', CueTone.info);
+    return true;
+  }
+}
+
+class _KneeState {
+  bool up = false;
+  double best = -9;
+  Duration? lastAt;
+}
+
+/// Glute bridges, lying on the back with knees bent, phone at floor level to the side. One rep = hips on the floor →
+/// lift until shoulders, hips and knees are in one line (hip angle ≥ 165°) → back down (hip angle ≤ 130°).
+/// The [_FlexCounter] works on "290 − hip angle", so "down" there means hips UP here.
+class GluteBridgeCounter extends _FlexCounter {
+  GluteBridgeCounter() : super(downAt: 125, upAt: 160, startAt: 145);
+
+  @override
+  String get lowerCue => 'Lift higher — squeeze your glutes until hips, knees and shoulders line up';
+  @override
+  String get upCue => 'Lower your hips all the way to the floor';
+  @override
+  String get readyCue => 'Hips down — now lift!';
+  @override
+  String get lostCue => 'Phone at floor level to your side — shoulders, hips and knees in view';
+  @override
+  String get formCueForPartial => 'Stay on your back with knees bent';
+
+  @override
+  double? measure(PoseFrame p) {
+    final s = RepCounter.pickSide(p, (s) => [s.shoulder, s.hip, s.knee]);
+    if (s == null) return null;
+    return 290 - angleAt(p[s.shoulder]!, p[s.hip]!, p[s.knee]!);
+  }
+
+  @override
+  String? formProblem(PoseFrame p) {
+    final s = RepCounter.pickSide(p, (s) => [s.shoulder, s.hip, s.knee]);
+    if (s == null) return null;
+    final sh = p[s.shoulder]!, hip = p[s.hip]!, knee = p[s.knee]!;
+    // Lying down: the torso is far from vertical, and the bent knee is the highest of the three points.
+    if (tiltFromHorizontal(sh, hip) > 55 || knee.y > sh.y) return 'Lie on your back, knees bent, feet flat on the floor';
+    return null;
   }
 }

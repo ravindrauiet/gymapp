@@ -235,7 +235,8 @@ const kHiddenArenaExercises = {'pullups'};
 
 extension ArenaApi on FitkeyApi {
   Future<List<ArenaExercise>> arenaExercises() async =>
-      ((await client.get('/arena/exercises'))['exercises'] as List)
+      // set=2: this build has camera counters for lunges, jumping jacks, high knees and glute bridges too.
+      ((await client.get('/arena/exercises', query: {'set': '2'}))['exercises'] as List)
           .map((e) => ArenaExercise.fromJson(e))
           .where((e) => !kHiddenArenaExercises.contains(e.id))
           .toList();

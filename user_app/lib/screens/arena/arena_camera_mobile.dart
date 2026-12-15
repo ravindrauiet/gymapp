@@ -118,6 +118,14 @@ class _ArenaCameraScreenState extends State<ArenaCameraScreen> with WidgetsBindi
       'Stand the phone upright against a wall or bottle, 2.5–3 m away and side-on to you, with head to feet in view.',
     'squats' =>
       'Stand the phone upright at hip height, 2–3 m away and side-on or at an angle, with head to feet in view.',
+    'lunges' =>
+      'Stand the phone upright at hip height, 2–3 m away and side-on to you, so your feet stay in view when you step forward.',
+    'jumping_jacks' =>
+      'Stand the phone upright at waist height, 2.5–3 m in front of you, so your whole body and raised hands fit in view.',
+    'high_knees' =>
+      'Stand the phone upright at waist height, 2–3 m in front of you (or to your side), with hips and knees in view.',
+    'glute_bridges' =>
+      'Stand the phone upright at floor level, about 2 m to your side, so your shoulders, hips and knees are in view.',
     _ => 'Stand the phone upright 2–3 m in front of the bar, so your hands, head, hips and legs are all in view.',
   };
 
