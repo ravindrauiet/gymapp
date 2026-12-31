@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 import 'package:permission_handler/permission_handler.dart' show openAppSettings, Permission, PermissionCheckShortcuts;
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../../data/arena_api.dart';
@@ -32,6 +33,51 @@ const _recordProofClip = false;
 /// On-screen pipeline readout (frames, poses, rotation, errors), so one screenshot from a real phone shows which
 /// stage fails. Turn off before the public release.
 const _showDiagnostics = true;
+
+/// How the member holds the phone during ProveIt (their choice, remembered). The screen is always locked to exactly
+/// this orientation, so the image rotation sent to ML Kit is known — never guessed from the motion sensor (a stale
+/// sensor value once made bodies look sideways → no reps).
+enum _View {
+  portrait(DeviceOrientation.portraitUp, 0, 'Portrait', 'Phone upright', Icons.stay_current_portrait_rounded),
+  landscapeLeft(DeviceOrientation.landscapeLeft, 90, 'Landscape', 'Phone on its side — top of the phone to the left',
+      Icons.stay_current_landscape_rounded),
+  landscapeRight(DeviceOrientation.landscapeRight, 270, 'Landscape (other way)',
+      'Phone on its side — top of the phone to the right', Icons.stay_current_landscape_rounded);
+
+  const _View(this.device, this.degrees, this.label, this.hint, this.icon);
+  final DeviceOrientation device;
+
+  /// Display rotation in degrees, as in Google's ML Kit camera sample (portraitUp 0, landscapeLeft 90, …).
+  final int degrees;
+  final String label;
+  final String hint;
+  final IconData icon;
+
+  bool get landscape => this != portrait;
+
+  static const _prefKey = 'proveit.view';
+
+  static Future<_View> load() async {
+    try {
+      final name = (await SharedPreferences.getInstance()).getString(_prefKey);
+      return _View.values.firstWhere((v) => v.name == name, orElse: () => _View.portrait);
+    } catch (_) {
+      return _View.portrait;
+    }
+  }
+
+  Future<void> save() async {
+    try {
+      await (await SharedPreferences.getInstance()).setString(_prefKey, name);
+    } catch (_) {}
+  }
+}
+
+/// ML Kit image rotation for [sensorOrientation] with the screen locked to [view] (Android; Google's formula).
+/// Portrait gives the sensor's own value — exactly what the app always used.
+@visibleForTesting
+int mlKitRotationDegrees({required int sensorOrientation, required bool frontCamera, required int viewDegrees}) =>
+    frontCamera ? (sensorOrientation + viewDegrees) % 360 : (sensorOrientation - viewDegrees + 360) % 360;
 
 /// Above this average per-frame cost the accurate pose model is replaced by the faster base model.
 const _maxAccurateMs = 350;
@@ -98,6 +144,9 @@ class _ArenaCameraScreenState extends State<ArenaCameraScreen> with WidgetsBindi
   // Camera choice (front by default); switching keeps the set running.
   CameraLensDirection _lens = CameraLensDirection.front;
   bool _switching = false;
+
+  /// Portrait or landscape — the member's choice (remembered), Android only.
+  _View _view = _View.portrait;
   Duration? _switchedAt; // set time of the last switch: auto-end waits a moment after it
   bool _autoEnded = false;
 
@@ -110,8 +159,13 @@ class _ArenaCameraScreenState extends State<ArenaCameraScreen> with WidgetsBindi
 
   int? get _target => widget.unlimited ? null : widget.level?.target;
 
-  /// Where to put the phone: always upright (portrait); a flat phone's front camera only sees the ceiling.
-  String get _placementHint => switch (widget.exercise.id) {
+  /// Where to put the phone, for the chosen view (portrait / landscape).
+  String get _placementHint => _view.landscape
+      ? _portraitHint.replaceFirst('Stand the phone upright', 'Stand the phone on its side (landscape)')
+      : _portraitHint;
+
+  /// Where to put the phone: upright (portrait); a flat phone's front camera only sees the ceiling.
+  String get _portraitHint => switch (widget.exercise.id) {
     'pushups' =>
       'Stand the phone upright against a wall or bottle, at floor level, about 2 m away — in front of you or to your side. Keep your head, shoulders and arms in view.',
     'plank' || 'burpees' =>
@@ -217,6 +271,13 @@ class _ArenaCameraScreenState extends State<ArenaCameraScreen> with WidgetsBindi
     try {
       // A late dispose of the previous camera would unbind the new one.
       await _releasing;
+      if (Platform.isAndroid) {
+        final saved = await _View.load();
+        if (saved != _view) {
+          _view = saved;
+          await SystemChrome.setPreferredOrientations([saved.device]);
+        }
+      }
       final cams = await availableCameras();
       if (cams.isEmpty) throw CameraException('NoCamera', 'No camera found on this device');
       final cam = cams.firstWhere((c) => c.lensDirection == _lens, orElse: () => cams.first);
@@ -256,7 +317,7 @@ class _ArenaCameraScreenState extends State<ArenaCameraScreen> with WidgetsBindi
     }
   }
 
-  /// Creates and initialises a controller for [cam], locked to portrait.
+  /// Creates and initialises a controller for [cam], locked to the chosen view (portrait by default).
   Future<CameraController> _openCamera(CameraDescription cam) async {
     final c = CameraController(
       cam,
@@ -271,7 +332,7 @@ class _ArenaCameraScreenState extends State<ArenaCameraScreen> with WidgetsBindi
       rethrow;
     }
     try {
-      await c.lockCaptureOrientation(DeviceOrientation.portraitUp); // also keeps CameraPreview's layout portrait
+      await c.lockCaptureOrientation(_view.device); // also keeps CameraPreview's layout in the chosen view
     } catch (_) {}
     return c;
   }
@@ -332,6 +393,79 @@ class _ArenaCameraScreenState extends State<ArenaCameraScreen> with WidgetsBindi
       if (wasActive && mounted && _phase == _Phase.active) _active.start();
       if (mounted) setState(() => _switching = false);
     }
+  }
+
+  /// Portrait ↔ landscape, before or during a set (Android). The screen locks to the new view, the camera keeps
+  /// running, the score is kept and the counter re-learns its baselines (like a camera switch).
+  Future<void> _setView(_View v) async {
+    final c = _c;
+    if (v == _view || c == null || _switching) return;
+    setState(() => _switching = true);
+    final wasActive = _phase == _Phase.active;
+    if (wasActive) _active.stop();
+    try {
+      _view = v;
+      unawaited(v.save());
+      await SystemChrome.setPreferredOrientations([v.device]);
+      try {
+        await c.lockCaptureOrientation(v.device);
+      } catch (_) {}
+      _pose = null;
+      _latencyN = 0;
+      _latencyMs = 0;
+      if (wasActive) {
+        _counter = _counter.carryOver(widget.exercise.id);
+        _switchedAt = _active.elapsed;
+      }
+    } finally {
+      if (wasActive && mounted && _phase == _Phase.active) _active.start();
+      if (mounted) setState(() => _switching = false);
+    }
+  }
+
+  /// Camera options sheet: view (portrait / landscape) and front / rear camera.
+  Future<void> _cameraOptions() async {
+    final picked = await showModalBottomSheet<Object>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Camera view', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+              const SizedBox(height: 4),
+              const Text('Landscape fits your whole body side-on — great for push-ups, plank and lunges.',
+                  style: TextStyle(color: AppColors.text2, fontSize: 12.5)),
+              const SizedBox(height: 8),
+              for (final v in _View.values)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(v.icon, color: v == _view ? AppColors.primary : AppColors.text2),
+                  title: Text(v.label, style: const TextStyle(fontWeight: FontWeight.w700)),
+                  subtitle: Text(v.hint),
+                  trailing: v == _view ? const Icon(Icons.check_circle_rounded, color: AppColors.primary) : null,
+                  onTap: () => Navigator.pop(ctx, v),
+                ),
+              const Divider(),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.cameraswitch_rounded),
+                title: Text(_lens == CameraLensDirection.front ? 'Use the rear camera' : 'Use the front (selfie) camera',
+                    style: const TextStyle(fontWeight: FontWeight.w700)),
+                subtitle: const Text('Front camera lets you see yourself while you work out'),
+                onTap: () => Navigator.pop(ctx, 'flip'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (!mounted || picked == null) return;
+    if (picked == 'flip') return _switchCamera();
+    if (picked is _View) return _setView(picked);
   }
 
   /// Frees a controller whose start-up failed, so it can't block the next attempt.
@@ -443,10 +577,18 @@ class _ArenaCameraScreenState extends State<ArenaCameraScreen> with WidgetsBindi
     if (c == null) return null;
     final cam = c.description;
 
-    // The screen is locked to portraitUp, so the display contributes 0° and the rotation is just the sensor's.
-    final rotation = InputImageRotationValue.fromRawValue(cam.sensorOrientation);
+    // The screen is locked to the chosen view, so the display rotation is known exactly. Portrait contributes 0° (the
+    // rotation is just the sensor's, as always); landscape uses Google's ML Kit formula. iOS buffers keep the sensor value.
+    final degrees = Platform.isAndroid
+        ? mlKitRotationDegrees(
+            sensorOrientation: cam.sensorOrientation,
+            frontCamera: cam.lensDirection == CameraLensDirection.front,
+            viewDegrees: _view.degrees,
+          )
+        : cam.sensorOrientation;
+    final rotation = InputImageRotationValue.fromRawValue(degrees);
     if (rotation == null) return null;
-    _dRotation = cam.sensorOrientation;
+    _dRotation = degrees;
 
     final w = image.width, h = image.height;
     final sideways = rotation == InputImageRotation.rotation90deg || rotation == InputImageRotation.rotation270deg;
@@ -914,6 +1056,18 @@ class _ArenaCameraScreenState extends State<ArenaCameraScreen> with WidgetsBindi
                       child: _circleButton(Icons.cameraswitch_rounded, _switchCamera),
                     ),
             ),
+          if (Platform.isAndroid &&
+              _c != null &&
+              !_switching &&
+              (_phase == _Phase.ready || _phase == _Phase.countdown || _phase == _Phase.active))
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: Semantics(
+                label: 'Camera view: ${_view.label}. Tap to change portrait or landscape',
+                button: true,
+                child: _circleButton(Icons.screen_rotation_rounded, _cameraOptions),
+              ),
+            ),
           if (_phase == _Phase.active) ...[
             if (_recording)
               Padding(
@@ -952,7 +1106,11 @@ class _ArenaCameraScreenState extends State<ArenaCameraScreen> with WidgetsBindi
   static String _clock(Duration d) =>
       '${d.inMinutes.toString().padLeft(2, '0')}:${(d.inSeconds % 60).toString().padLeft(2, '0')}';
 
+  bool get _isLandscapeUi => MediaQuery.orientationOf(context) == Orientation.landscape;
+
   List<Widget> _activeOverlay(ArenaVisual v) {
+    final land = _isLandscapeUi;
+    final ring = land ? 120.0 : 168.0;
     final cue = _counter.cue;
     final cueColor = switch (cue.tone) {
       CueTone.good => AppColors.green,
@@ -966,7 +1124,7 @@ class _ArenaCameraScreenState extends State<ArenaCameraScreen> with WidgetsBindi
       Positioned(
         top: MediaQuery.paddingOf(context).top + 62,
         left: 16,
-        right: 16,
+        right: land ? 250 : 16,
         child: AnimatedSwitcher(
           duration: const Duration(milliseconds: 200),
           child: Container(
@@ -1000,7 +1158,7 @@ class _ArenaCameraScreenState extends State<ArenaCameraScreen> with WidgetsBindi
         Positioned(
           top: MediaQuery.paddingOf(context).top + 124,
           left: 16,
-          right: 16,
+          right: land ? 250 : 16,
           child: Container(
             padding: const EdgeInsets.all(14),
             decoration: BoxDecoration(
@@ -1033,15 +1191,16 @@ class _ArenaCameraScreenState extends State<ArenaCameraScreen> with WidgetsBindi
         ),
       // Big counter + finish
       Positioned(
-        left: 16,
+        left: land ? null : 16,
         right: 16,
-        bottom: MediaQuery.paddingOf(context).bottom + 16,
+        width: land ? 220 : null,
+        bottom: MediaQuery.paddingOf(context).bottom + (land ? 8 : 16),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             SizedBox(
-              width: 168,
-              height: 168,
+              width: ring,
+              height: ring,
               child: Stack(
                 alignment: Alignment.center,
                 children: [
@@ -1067,9 +1226,9 @@ class _ArenaCameraScreenState extends State<ArenaCameraScreen> with WidgetsBindi
                         builder: (_, s, child) => Transform.scale(scale: s, child: child),
                         child: Text(
                           '${_counter.reps}',
-                          style: const TextStyle(
+                          style: TextStyle(
                             color: Colors.white,
-                            fontSize: 64,
+                            fontSize: land ? 46 : 64,
                             fontWeight: FontWeight.w800,
                             height: 1,
                             letterSpacing: -2,
@@ -1105,8 +1264,9 @@ class _ArenaCameraScreenState extends State<ArenaCameraScreen> with WidgetsBindi
                 ),
               ),
             ],
-            const SizedBox(height: 14),
+            SizedBox(height: land ? 8 : 14),
             AppButton(
+              height: land ? 46 : 54,
               label: _levelDone ? 'Finish & save' : 'Finish',
               icon: Icons.flag_rounded,
               color: _levelDone ? AppColors.green : AppColors.surface,
@@ -1147,7 +1307,10 @@ class _ArenaCameraScreenState extends State<ArenaCameraScreen> with WidgetsBindi
 
   // Narrow and scrollable so it fits the short landscape screen without hiding the person.
   Widget _sheet({required Widget child}) => ConstrainedBox(
-    constraints: BoxConstraints(maxWidth: 560, maxHeight: MediaQuery.sizeOf(context).height * 0.85),
+    constraints: BoxConstraints(
+      maxWidth: 560,
+      maxHeight: MediaQuery.sizeOf(context).height * (_isLandscapeUi ? 0.7 : 0.85),
+    ),
     child: Container(
       width: double.infinity,
       decoration: const BoxDecoration(
@@ -1202,6 +1365,25 @@ class _ArenaCameraScreenState extends State<ArenaCameraScreen> with WidgetsBindi
               ),
             ],
           ),
+          if (Platform.isAndroid) ...[
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                ActionChip(
+                  avatar: Icon(_view.icon, size: 18),
+                  label: Text(_view.landscape ? 'Landscape' : 'Portrait'),
+                  onPressed: _cameraOptions,
+                ),
+                ActionChip(
+                  avatar: const Icon(Icons.cameraswitch_rounded, size: 18),
+                  label: Text(_lens == CameraLensDirection.front ? 'Front camera' : 'Rear camera'),
+                  onPressed: _switching ? null : _switchCamera,
+                ),
+              ],
+            ),
+          ],
           const SizedBox(height: 14),
           AppButton(label: 'Start · 3-2-1', icon: Icons.play_arrow_rounded, onPressed: _startCountdown),
         ],
